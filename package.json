@@ -20,6 +20,7 @@
   },
   "homepage": "https://github.com/ST0503-BED/bed-ca1-Inferno1172#readme",
   "dependencies": {
+    "@supabase/supabase-js": "^2.95.3",
     "axios": "^1.13.2",
     "bcrypt": "^6.0.0",
     "crypto": "^1.0.1",

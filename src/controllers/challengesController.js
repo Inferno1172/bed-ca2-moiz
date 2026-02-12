@@ -1,122 +1,70 @@
-/**
- * @fileoverview Controller for managing user wellness challenges.
- * @module controllers/challengesController
- * @requires ../models/challengesModel
- */
+const challengeService = require("../services/challengeService");
 
-const model = require("../models/challengesModel");
-
-/**
- * Creates a new wellness challenge.
- *
- * @param {Object} req.body - { description, user_id, points }
- * @param {Object} res - Express response object
- * @returns {Object} Created challenge details
- * @throws 500 on database error
- */
-module.exports.createNewChallenge = (req, res) => {
-  if (req.body.points > 50) {
-    return res.status(400).json({ message: "Points cannot exceed 50." });
-  }
-
-  const data = {
-    description: req.body.description,
-    user_id: req.user.user_id, // Use ID from JWT
-    points: req.body.points,
-  };
-
-  model.insertSingle(data, (err, results) => {
-    if (err) {
-      console.error("Error createNewChallenge:", err);
-      return res.status(500).json({ message: "Internal server error." });
+module.exports.createNewChallenge = async (req, res, next) => {
+  try {
+    const { description, points } = req.body;
+    
+    if (points > 50) {
+      return res.status(400).json({ message: "Points cannot exceed 50." });
     }
 
+    const newChallenge = await challengeService.createChallenge(req.user.user_id, description, points);
+    
     res.status(201).json({
-      challenge_id: results.insertId,
-      description: data.description,
-      creator_id: data.user_id,
-      points: data.points,
+       challenge_id: newChallenge.challenge_id,
+       description: newChallenge.description,
+       creator_id: newChallenge.creator_id,
+       points: newChallenge.points
     });
-  });
-};
-
-/**
- * Retrieves all wellness challenges.
- *
- * @param {Object} req - Express request object
- * @param {Object} res - Express response object
- * @returns {Array<Object>} List of challenges
- * @throws 500 on database error
- */
-module.exports.readAllChallenges = (req, res) => {
-  model.readAllChallenges((err, results) => {
-    if (err) {
-      console.error("Error readAllChallenges:", err);
-      return res.status(500).json({ message: "Internal server error." });
-    }
-
-    res.status(200).json(results);
-  });
-};
-
-/**
- * Updates a wellness challenge by ID.
- *
- * @param {Object} req.params - { challenge_id }
- * @param {Object} req.body - { description, points, user_id }
- * @param {Object} res - Express response object
- * @returns {Object} Updated challenge details
- * @throws 500 on database error
- */
-module.exports.updateChallenge = (req, res) => {
-  if (req.body.points > 50) {
-    return res.status(400).json({ message: "Points cannot exceed 50." });
+  } catch (err) {
+    next(err);
   }
+};
 
-  const data = {
-    challenge_id: parseInt(req.params.challenge_id),
-    description: req.body.description,
-    points: req.body.points,
-    user_id: req.user.user_id, // Use ID from JWT
-  };
+module.exports.readAllChallenges = async (req, res, next) => {
+  try {
+    const challenges = await challengeService.getAllChallenges();
+    res.status(200).json(challenges);
+  } catch (err) {
+    next(err);
+  }
+};
 
-  model.updateChallengeById(data, (err) => {
-    if (err) {
-      console.error("Error updateChallenge:", err);
-      return res.status(500).json({ message: "Internal server error." });
+module.exports.updateChallenge = async (req, res, next) => {
+  try {
+    const challenge_id = parseInt(req.params.challenge_id);
+    const { description, points } = req.body;
+
+    if (points > 50) {
+      return res.status(400).json({ message: "Points cannot exceed 50." });
     }
+
+    const updated = await challengeService.updateChallenge(challenge_id, req.user.user_id, {
+      description, points
+    });
 
     res.status(200).json({
-      challenge_id: data.challenge_id,
-      description: data.description,
-      creator_id: data.user_id,
-      points: data.points,
+      challenge_id: updated.challenge_id,
+      description: updated.description,
+      creator_id: updated.creator_id,
+      points: updated.points
     });
-  });
+  } catch (err) {
+    // If no row updated (might be wrong creator), how to handle? 
+    // Supabase update returns empty array if no match. 
+    // Service returns data. 
+    // If service returns null/empty, we can 404/403.
+    // Assuming service throws or returns object.
+    next(err);
+  }
 };
 
-/**
- * Deletes a wellness challenge by ID.
- *
- * @param {Object} req.params - { challenge_id }
- * @param {Object} res - Express response object
- * @returns {void} 204 No Content on success
- * @throws 404 if challenge not found
- * @throws 500 on database error
- */
-module.exports.deleteChallenge = (req, res) => {
-  const data = { challenge_id: parseInt(req.params.challenge_id) };
-
-  model.deleteChallengeById(data, (err, results) => {
-    if (err) {
-      console.error("Error deleteChallenge:", err);
-      return res.status(500).json({ message: "Internal server error." });
-    }
-
-    if (results.affectedRows === 0) {
-      return res.status(404).json({ message: "Challenge not found." });
-    }
-
+module.exports.deleteChallenge = async (req, res, next) => {
+  try {
+    const challenge_id = parseInt(req.params.challenge_id);
+    await challengeService.deleteChallenge(challenge_id);
     res.sendStatus(204);
-  });
+  } catch (err) {
+    next(err);
+  }
 };

@@ -1,9 +1,9 @@
-require("dotenv").config(); // load environment variables
+require("dotenv").config();
 
-const app = require("./src/app"); // import express app
+const app = require("./src/app");
 
-const PORT = 3000;
+const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, () => {
-  console.log(`CA2 App listening on port ${PORT}`);
+  console.log(`Server running on port ${PORT}`);
 });

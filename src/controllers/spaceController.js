@@ -1,409 +1,263 @@
-/**
- * @fileoverview Controller for managing the space exploration game mechanics, 
- * including user journeys, planet discovery, spacecraft upgrades, and achievements.
- * @module controllers/spaceController
- * @requires ../models/spaceModel
- * @requires ../models/usersModel
- * @requires ../utils/gameMechanics/getNextPlanet
- * @requires ../utils/gameMechanics/calculatePointsMultiplier
- */
+const spaceService = require("../services/spaceService");
+const userService = require("../services/userService");
+const { getNextPlanet, calculatePointsMultiplier, awardPoints } = require("../utils/gameMechanics");
 
-// Import space-related database operations
-const model = require("../models/spaceModel");
+// === HELPER ===
+// Checking achievements logic moved to Service but we need to call it where appropriate
+// We can wrap it here or in service. 
+// Ideally "SpaceService" should handle "checkAndAwardAchievements".
+async function checkSpaceAchievements(userId) {
+  try {
+    const userStats = await spaceService.getUserStats(userId);
+    const achievements = await spaceService.getEligibleAchievements(userStats);
 
-// Import user-related database operations
-const usersModel = require("../models/usersModel");
+    if (achievements.length === 0) return;
 
-// Import game utility functions
-const {
-  getNextPlanet,
-  calculatePointsMultiplier,
-  awardPoints,
-} = require("../utils/gameMechanics");
+    // Get current user again to be safe for updates
+    const user = await userService.getUserById(userId);
+    let bonusPoints = 0;
 
-/**
- * INTERNAL: Check and award eligible achievements for a user.
- *
- * Iterates over all achievements the user is eligible for and awards them.
- * Also updates user points for the achievement rewards.
- *
- * @param {number} user_id - ID of the user
- */
-function checkSpaceAchievements(user_id) {
-  // Fetch user statistics to determine eligible achievements
-  model.getUserStats({ user_id }, (err, stats) => {
-    if (err || stats.length === 0) return;
+    for (const achievement of achievements) {
+       await spaceService.awardAchievement(userId, achievement.achievement_id);
+       bonusPoints += achievement.reward_points || 0;
+    }
 
-    const userStats = stats[0];
-
-    // Determine which achievements the user qualifies for
-    model.getEligibleAchievements(userStats, (err, achievements) => {
-      if (err || achievements.length === 0) return;
-
-      // Retrieve current user data for point updates
-      usersModel.readUserById({ user_id }, (err, userResults) => {
-        if (err || userResults.length === 0) return;
-
-        let user = userResults[0];
-        let bonusPoints = 0;
-        let completed = 0;
-
-        // Award each achievement and sum up points
-        achievements.forEach((achievement) => {
-          model.awardAchievement(
-            { user_id, achievement_id: achievement.achievement_id },
-            (err) => {
-              completed++;
-
-              if (!err || err.code === "ER_DUP_ENTRY") {
-                bonusPoints += achievement.reward_points || 0;
-              } else {
-                console.error("Error awarding achievement:", err);
-              }
-
-              // Once all achievements are processed, update user points
-              if (completed === achievements.length && bonusPoints > 0) {
-                usersModel.updateUserById(
-                  {
-                    user_id,
-                    username: user.username,
-                    points: user.points + bonusPoints,
-                  },
-                  (err) => {
-                    if (err)
-                      console.error("Error updating achievement rewards:", err);
-                  }
-                );
-              }
-            }
-          );
-        });
-      });
-    });
-  });
+    if (bonusPoints > 0) {
+       await userService.updateUser(userId, { points: user.points + bonusPoints });
+    }
+  } catch (err) {
+    console.error("Error checking achievements:", err);
+  }
 }
 
-/**
- * GET /space/journey/:user_id
- * Retrieve a user's space exploration journey.
- *
- * @param {Object} req.user - Authenticated user object
- * @param {Array<Object>} req.planets - User's discovered planets
- * @param {Object} res - Express response object
- * @returns {Object} Journey data with next planet, discovered planets, and progress
- * @throws 500 on database error
- */
-module.exports.getUserJourney = (req, res) => {
-  const user = req.targetUser; // Use target user from checkUserExists
-  const discoveredPlanets = req.planets;
+// === CONTROLLER METHODS ===
 
-  // Fetch all planets to calculate next exploration target
-  model.getAllPlanets((err, allPlanets) => {
-    if (err) return res.status(500).json({ message: "Internal server error." });
-
-    // Determine the next planet the user can attempt to discover
+module.exports.getUserJourney = async (req, res, next) => {
+  try {
+    const user = req.targetUser; // From middleware
+    const allPlanets = await spaceService.getAllPlanets();
+    const discoveredPlanets = await spaceService.getUserPlanets(user.user_id);
+    
+    // Calculate fuel/points dynamic
+    // Note: User points are treated as fuel
     const nextPlanet = getNextPlanet(discoveredPlanets, allPlanets);
 
     res.status(200).json({
       user: {
         user_id: user.user_id,
         username: user.username,
-        fuel: user.points, // Fuel corresponds to user's points
+        fuel: user.points
       },
       discoveredPlanets,
       next_planet: nextPlanet,
-      can_discover_next: nextPlanet
-        ? user.points >= nextPlanet.fuel_required
-        : false,
+      can_discover_next: nextPlanet ? user.points >= nextPlanet.fuel_required : false,
       total_planets: allPlanets.length,
-      discovery_progress: `${discoveredPlanets.length}/${allPlanets.length}`,
+      discovery_progress: `${discoveredPlanets.length}/${allPlanets.length}`
     });
-  });
+  } catch (err) {
+    next(err);
+  }
 };
 
-/**
- * POST /space/discover
- * Discover a new planet for a user.
- *
- * @param {Object} req.body - { user_id, planet_id }
- * @param {Object} req.user - Authenticated user object
- * @param {Object} res - Express response object
- * @returns {Object} Discovery result including new fuel and bonus reward
- * @throws 400 if not enough fuel
- * @throws 404 if planet not found
- * @throws 409 if planet already discovered
- * @throws 500 on database error
- */
-module.exports.discoverPlanet = (req, res) => {
-  const user_id = req.user.user_id; // Get from JWT
-  const { planet_id } = req.body;
+module.exports.discoverPlanet = async (req, res, next) => {
+  try {
+    const user_id = req.user.user_id;
+    const { planet_id } = req.body;
 
-  // Check if user has already discovered the planet
-  model.checkPlanetDiscovery({ user_id, planet_id }, (err, results) => {
-    if (err) return res.status(500).json({ message: "Internal server error." });
-    if (results.length > 0)
+    // Check discovery
+    const hasDiscovered = await spaceService.checkPlanetDiscovery(user_id, planet_id);
+    if (hasDiscovered) {
       return res.status(409).json({ message: "Planet already discovered!" });
+    }
 
-    // Fetch planet details to validate discovery
-    model.getPlanetById({ planet_id }, (err, planetResults) => {
-      if (err || planetResults.length === 0)
-        return res.status(404).json({ message: "Planet not found." });
+    // Get Planet
+    const planet = await spaceService.getPlanetById(planet_id);
+    if (!planet) return res.status(404).json({ message: "Planet not found." });
 
-      const planet = planetResults[0];
-      const user = req.targetUser; // This should be the same as req.user since checkUserExists is likely on the same ID
+    const user = req.targetUser; // From middleware
 
-      // Ensure user has enough fuel to discover the planet
-      if (user.points < planet.fuel_required)
-        return res.status(400).json({
-          message: "Not enough fuel!",
-          required: planet.fuel_required,
-          current: user.points,
-        });
+    if (user.points < planet.fuel_required) {
+       return res.status(400).json({
+         message: "Not enough fuel!",
+         required: planet.fuel_required,
+         current: user.points
+       });
+    }
 
-      // Record the discovery in database
-      model.discoverPlanet({ user_id, planet_id }, (err) => {
-        if (err)
-          return res.status(500).json({ message: "Internal server error." });
+    // Record Discovery
+    await spaceService.discoverPlanet(user_id, planet_id);
 
-      model.getUserUpgrades({ user_id }, (err, upgrades) => {
-        if (err) return res.status(500).json({ message: "Internal server error." });
+    // Calculate Reward
+    const upgrades = await spaceService.getUserUpgrades(user_id);
+    const multiplier = calculatePointsMultiplier(upgrades);
+    const finalReward = awardPoints(planet.discovery_reward, multiplier);
+    const newPoints = user.points - planet.fuel_required + finalReward;
 
-        const multiplier = calculatePointsMultiplier(upgrades);
-        const finalReward = awardPoints(planet.discovery_reward, multiplier);
-        const newPoints = user.points - planet.fuel_required + finalReward;
+    // Update User
+    await userService.updateUser(user_id, { points: newPoints });
 
-        // Update user's fuel/points after discovery
-        usersModel.updateUserById(
-          { user_id, username: user.username, points: newPoints },
-          (err) => {
-            if (err) console.error("Error updating points:", err);
+    // Check Achievements
+    await checkSpaceAchievements(user_id);
 
-            // Check if new achievements unlocked due to discovery
-            checkSpaceAchievements(user_id);
-
-            res.status(201).json({
-              message: `Discovered ${planet.name}!`,
-              planet,
-              bonus_reward: finalReward,
-              new_fuel_total: newPoints,
-            });
-          }
-        );
-      });
-      });
+    res.status(201).json({
+      message: `Discovered ${planet.name}!`,
+      planet,
+      bonus_reward: finalReward,
+      new_fuel_total: newPoints
     });
-  });
+
+  } catch (err) {
+    next(err);
+  }
 };
 
-/**
- * GET /space/shop
- * Retrieve spacecraft shop items with optional user-specific data.
- *
- * @param {Object} req.query - { user_id?, category? }
- * @param {Array<Object>} req.planets - User's discovered planets (optional)
- * @param {Object} res - Express response object
- * @returns {Array<Object>} Shop items with ownership and unlock status
- * @throws 500 on database error
- */
-module.exports.getSpacecraftShop = (req, res) => {
-  const user_id = req.user ? req.user.user_id : null; // Get from JWT if authenticated
-  const category = req.query.category;
+module.exports.getSpacecraftShop = async (req, res, next) => {
+  try {
+    const { category } = req.query;
+    const user_id = req.user ? req.user.user_id : null;
 
-  // Fetch all shop upgrades in the requested category
-  model.getSpacecraftUpgrades({ category }, (err, upgrades) => {
-    if (err) return res.status(500).json({ message: "Internal server error." });
-    if (!user_id || !req.planets) return res.status(200).json(upgrades);
+    const upgrades = await spaceService.getSpacecraftUpgrades(category);
 
-    const planetsDiscovered = req.planets.length;
+    if (!user_id) return res.status(200).json(upgrades); // Logic from old controller
 
-    // Fetch upgrades already owned by the user
-    model.getUserUpgrades({ user_id }, (err, ownedUpgrades) => {
-      if (err)
-        return res.status(500).json({ message: "Internal server error." });
+    // Start of logic requiring user context
+    // We need to fetch discovered planets count for unlock requirement
+    const userStats = await spaceService.getUserStats(user_id);
+    const planetsDiscovered = userStats.planets_discovered;
 
-      const ownedIds = ownedUpgrades.map((u) => u.upgrade_id);
+    const ownedUpgrades = await spaceService.getUserUpgrades(user_id);
+    const ownedIds = ownedUpgrades.map(u => u.upgrade_id);
 
-      // Combine ownership and unlock status into shop items
-      const shopItems = upgrades.map((upgrade) => ({
-        ...upgrade,
-        is_owned: ownedIds.includes(upgrade.upgrade_id),
-        is_locked: planetsDiscovered < upgrade.unlock_requirement,
-        unlock_progress: `${planetsDiscovered}/${upgrade.unlock_requirement}`,
-      }));
+    const shopItems = upgrades.map(u => ({
+      ...u,
+      is_owned: ownedIds.includes(u.upgrade_id),
+      is_locked: planetsDiscovered < u.unlock_requirement,
+      unlock_progress: `${planetsDiscovered}/${u.unlock_requirement}`
+    }));
 
-      res.status(200).json(shopItems);
-    });
-  });
+    res.status(200).json(shopItems);
+  } catch (err) {
+    next(err);
+  }
 };
 
-/**
- * POST /space/purchase
- * Purchase a spacecraft upgrade for a user.
- *
- * @param {Object} req.body - { user_id, upgrade_id }
- * @param {Object} req.user - Authenticated user object
- * @param {Array<Object>} req.planets - User's discovered planets
- * @param {Object} res - Express response object
- * @returns {Object} Purchase result including remaining fuel
- * @throws 400 if not enough fuel
- * @throws 403 if upgrade locked
- * @throws 500 on database error
- */
-module.exports.purchaseUpgrade = (req, res) => {
-  const user_id = req.user.user_id; // Get from JWT
-  const { upgrade_id } = req.body;
+module.exports.purchaseUpgrade = async (req, res, next) => {
+  try {
+    const user_id = req.user.user_id;
+    const { upgrade_id } = req.body;
 
-  model.getUpgradeById({ upgrade_id }, (err, upgradeResults) => {
-    const upgrade = upgradeResults[0];
-    const user = req.targetUser; // Found by checkUserExists
+    const upgrade = await spaceService.getUpgradeById(upgrade_id);
+    if (!upgrade) return res.status(404).json({ message: "Upgrade not found" }); // Handled implicitly usually
 
-    // Check unlock requirements based on planets discovered
-    if (req.planets.length < upgrade.unlock_requirement)
-      return res.status(403).json({
-        message: "Upgrade locked!",
-        required_planets: upgrade.unlock_requirement,
-        current_planets: req.planets.length,
-      });
+    const user = req.targetUser;
 
-    // Ensure user has enough fuel
-    if (user.points < upgrade.price)
+    // Check unlocking
+    // We need planets count
+    const userStats = await spaceService.getUserStats(user_id);
+    
+    if (userStats.planets_discovered < upgrade.unlock_requirement) {
+       return res.status(403).json({
+         message: "Upgrade locked!",
+         required_planets: upgrade.unlock_requirement,
+         current_planets: userStats.planets_discovered
+       });
+    }
+
+    if (user.points < upgrade.price) {
       return res.status(400).json({
         message: "Not enough fuel!",
         required: upgrade.price,
-        current: user.points,
+        current: user.points
       });
+    }
 
+    // Purchase
     const newPoints = user.points - upgrade.price;
+    await userService.updateUser(user_id, { points: newPoints });
 
-    // Deduct fuel and update user points
-    usersModel.updateUserById(
-      { user_id, username: user.username, points: newPoints },
-      (err) => {
-        if (err)
-          return res.status(500).json({ message: "Internal server error." });
+    await spaceService.addUpgradeToUser(user_id, upgrade_id);
 
-        // Add the purchased upgrade to user's inventory
-        model.addUpgradeToUser({ user_id, upgrade_id }, (err) => {
-          if (err)
-            return res.status(500).json({ message: "Internal server error" });
+    await checkSpaceAchievements(user_id);
 
-          // Check for achievements unlocked after purchase
-          checkSpaceAchievements(user_id);
+    res.status(201).json({
+      message: "Upgrade purchased!",
+      upgrade: upgrade.name,
+      cost: upgrade.price,
+      remaining_fuel: newPoints
+    });
 
-          res.status(201).json({
-            message: "Upgrade purchased!",
-            upgrade: upgrade.name,
-            cost: upgrade.price,
-            remaining_fuel: newPoints,
-          });
-        });
-      }
-    );
-  });
+  } catch (err) {
+    if (err.code === "23505") {
+       return res.status(400).json({ message: "You already own this upgrade." });
+    }
+    next(err);
+  }
 };
 
-/**
- * GET /space/ship/:user_id
- * Retrieve user's spacecraft with equipped upgrades.
- *
- * @param {Object} req.params - { user_id }
- * @param {Object} res - Express response object
- * @returns {Object} Spacecraft data including upgrades and points multiplier
- * @throws 500 on database error
- */
-module.exports.getUserSpacecraft = (req, res) => {
-  const user_id = parseInt(req.params.user_id, 10);
-
-  model.getUserUpgrades({ user_id }, (err, upgrades) => {
-    if (err) return res.status(500).json({ message: "Internal server error." });
-
-    // Calculate points multiplier from equipped upgrades
+module.exports.getUserSpacecraft = async (req, res, next) => {
+  try {
+    const user_id = parseInt(req.params.user_id);
+    const upgrades = await spaceService.getUserUpgrades(user_id);
     const multiplier = calculatePointsMultiplier(upgrades);
 
-    // Group upgrades by category for easier UI handling
     const grouped = {
-      engine: upgrades.filter((u) => u.category === "engine"),
-      hull: upgrades.filter((u) => u.category === "hull"),
-      cosmetic: upgrades.filter((u) => u.category === "cosmetic"),
-      special: upgrades.filter((u) => u.category === "special"),
+      engine: upgrades.filter(u => u.category === "engine"),
+      hull: upgrades.filter(u => u.category === "hull"),
+      cosmetic: upgrades.filter(u => u.category === "cosmetic"),
+      special: upgrades.filter(u => u.category === "special")
     };
 
     res.status(200).json({
       upgrades: grouped,
       total_upgrades: upgrades.length,
       points_multiplier: multiplier.toFixed(2) + "x",
-      equipped_count: upgrades.filter((u) => u.is_equipped).length,
+      equipped_count: upgrades.filter(u => u.is_equipped).length
     });
-  });
+  } catch (err) {
+    next(err);
+  }
 };
 
-/**
- * PUT /space/upgrade/toggle
- * Equip or unequip a spacecraft upgrade.
- *
- * @param {Object} req.body - { user_id, upgrade_id, is_equipped }
- * @param {Object} res - Express response object
- * @returns {Object} Message indicating new upgrade status
- * @throws 404 if upgrade not found
- * @throws 500 on database error
- */
-module.exports.toggleUpgradeEquipped = (req, res) => {
-  const user_id = req.user.user_id; // Get from JWT
-  const { upgrade_id, is_equipped } = req.body;
+module.exports.toggleUpgradeEquipped = async (req, res, next) => {
+  try {
+    const user_id = req.user.user_id;
+    const { upgrade_id, is_equipped } = req.body;
 
-  model.toggleUpgradeEquipped(
-    { user_id, upgrade_id, is_equipped },
-    (err, results) => {
-      if (err)
-        return res.status(500).json({ message: "Internal server error." });
-      if (results.affectedRows === 0)
-        return res.status(404).json({ message: "Upgrade not found." });
-
-      res.status(200).json({
-        message: is_equipped ? "Upgrade equipped!" : "Upgrade unequipped!",
-      });
+    const success = await spaceService.toggleUpgradeEquipped(user_id, upgrade_id, is_equipped);
+    
+    if (!success) {
+      return res.status(404).json({ message: "Upgrade not found." });
     }
-  );
+
+    res.status(200).json({
+      message: is_equipped ? "Upgrade equipped!" : "Upgrade unequipped!"
+    });
+  } catch (err) {
+    next(err);
+  }
 };
 
-/**
- * GET /space/achievements/:user_id
- * Retrieve all achievements and user's progress.
- *
- * @param {Object} req.params - { user_id }
- * @param {Object} res - Express response object
- * @returns {Object} Achievement list with earned status and completion ratio
- * @throws 500 on database error
- */
-module.exports.getUserAchievements = (req, res) => {
-  const user_id = parseInt(req.params.user_id, 10);
+module.exports.getUserAchievements = async (req, res, next) => {
+  try {
+    const user_id = parseInt(req.params.user_id);
+    const earned = await spaceService.getUserAchievements(user_id);
+    const all = await spaceService.getAllAchievements();
 
-  // Fetch user's earned achievements
-  model.getUserAchievements({ user_id }, (err, earnedAchievements) => {
-    if (err) return res.status(500).json({ message: "Internal server error." });
+    const earnedIds = earned.map(e => e.achievement_id);
 
-    // Fetch all achievements for comparison
-    model.getAllAchievements((err, allAchievements) => {
-      if (err)
-        return res.status(500).json({ message: "Internal server error." });
+    const achievements = all.map(a => ({
+      ...a,
+      is_earned: earnedIds.includes(a.achievement_id),
+      earned_at: earned.find(e => e.achievement_id === a.achievement_id)?.earned_at
+    }));
 
-      const earnedIds = earnedAchievements.map((a) => a.achievement_id);
-
-      // Merge earned status with full achievement list
-      const achievements = allAchievements.map((achievement) => ({
-        ...achievement,
-        is_earned: earnedIds.includes(achievement.achievement_id),
-        earned_at: earnedAchievements.find(
-          (a) => a.achievement_id === achievement.achievement_id
-        )?.earned_at,
-      }));
-
-      res.status(200).json({
-        achievements,
-        earned_count: earnedAchievements.length,
-        total_count: allAchievements.length,
-        completion: `${earnedAchievements.length}/${allAchievements.length}`,
-      });
+    res.status(200).json({
+      achievements,
+      earned_count: earned.length,
+      total_count: all.length,
+      completion: `${earned.length}/${all.length}`
     });
-  });
+  } catch (err) {
+    next(err);
+  }
 };
